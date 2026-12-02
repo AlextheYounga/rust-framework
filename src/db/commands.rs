@@ -19,6 +19,9 @@ use crate::db::DatabaseManager;
 use crate::db::seeders::Seeders;
 use crate::str::Str;
 
+mod output;
+mod show;
+
 pub(crate) fn register(commands: &mut Commands) {
     commands
         .add::<Make>()
@@ -26,7 +29,8 @@ pub(crate) fn register(commands: &mut Commands) {
         .add::<Fresh>()
         .add::<Status>()
         .add::<Dump>()
-        .add::<Wipe>();
+        .add::<Wipe>()
+        .add::<show::Show>();
 }
 
 /// Drop all tables, views, and types.
