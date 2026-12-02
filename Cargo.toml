@@ -13,7 +13,7 @@ keywords = ["laravel", "web", "framework", "http", "axum"]
 categories = ["web-programming", "web-programming::http-server", "database"]
 # Keep `docs/` so applications can read the guides for their installed version offline...
 # Exclude `.cargo` so docs.rs uses its own rustdoc instead of `scripts/rustdoc`...
-exclude = ["/macros", "/crates", "/scripts", "/.cargo", "/.github"]
+exclude = ["/macros", "/crates", "/packages", "/scripts", "/.cargo", "/.github"]
 autotests = false
 
 [lib]
@@ -208,6 +208,7 @@ libc.workspace = true
 
 [workspace]
 members = ["crates/*", "macros/*"]
+exclude = ["packages/boost"]
 
 [workspace.package]
 version = "0.1.3"
