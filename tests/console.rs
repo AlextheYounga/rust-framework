@@ -451,7 +451,10 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         "cache:clear",
         "cache:prune",
         "db",
+        "db:monitor",
         "db:seed",
+        "db:show",
+        "db:table",
         "db:wipe",
         "feature",
         "feature:purge",
@@ -508,7 +511,10 @@ async fn listings_sort_commands_under_their_first_namespace_and_hide_private_com
         cfg!(feature = "database")
             || ![
                 "db",
+                "db:monitor",
                 "db:seed",
+                "db:show",
+                "db:table",
                 "db:wipe",
                 "make",
                 "make:migration",
