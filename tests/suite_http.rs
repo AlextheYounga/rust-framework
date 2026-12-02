@@ -19,6 +19,8 @@ mod inertia;
 #[cfg(feature = "leptos")]
 mod leptos;
 mod middleware_functions;
+#[cfg(feature = "passkeys")]
+mod passkeys;
 mod rate_limiting;
 mod requests;
 mod resources;
