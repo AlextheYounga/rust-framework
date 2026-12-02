@@ -1131,7 +1131,7 @@ When a count reaches or exceeds `--max`, the command dispatches a typed `db::Dat
 
 The count belongs to the server or proxy reached by the selected write connection. It is not the size of this process's SQLx pool and does not aggregate separate hosts behind a proxy or multi-host endpoint. The command includes its own database session in the observed count. SQLite reports connection monitoring as unsupported and dispatches no event.
 
-PostgreSQL reads `pg_stat_activity`, while MySQL and MariaDB read `Threads_connected` from Performance Schema. The configured database account must have access to that server metadata. A connection proxy may report the proxy's view of connections rather than every backend session.
+PostgreSQL reads `pg_stat_activity`, while MySQL and MariaDB read the server's global `Threads_connected` status. The configured database account must have access to that server metadata. A connection proxy may report the proxy's view of connections rather than every backend session.
 
 <a name="native-sqlx-access"></a>
 ## Native SQLx access

@@ -456,7 +456,8 @@ impl<'a> Schema<'a> {
                 Driver::MySql | Driver::MariaDb => {
                     "select table_name as `name`, table_schema as `schema`, \
                      cast(data_length + index_length as signed) as `size`, \
-                     nullif(table_comment, '') as `comment`, engine, table_collation as `collation` from information_schema.tables \
+                     nullif(table_comment, '') as `comment`, engine as `engine`, table_collation as `collation` \
+                     from information_schema.tables \
                      where table_schema = database() and table_type in ('BASE TABLE', 'SYSTEM VERSIONED') \
                      order by table_name"
                 }

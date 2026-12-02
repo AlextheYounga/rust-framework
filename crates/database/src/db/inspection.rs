@@ -360,25 +360,31 @@ impl AnyConnection {
     ///
     /// Returns an error when the server cannot be reached or denies access to connection status.
     pub async fn open_connection_count(&self) -> Result<Option<u64>> {
-        let count = match self.driver() {
-            Driver::Postgres => {
-                self.query("select count(*) from pg_stat_activity")
-                    .use_write_connection()
-                    .scalar::<i64>()
-                    .await?
-            }
-            Driver::MySql | Driver::MariaDb => {
-                self.query(
-                    "select cast(variable_value as signed) from performance_schema.session_status \
-                     where variable_name = 'Threads_connected'",
-                )
+        match self.driver() {
+            Driver::Postgres => self
+                .query("select count(*) from pg_stat_activity")
                 .use_write_connection()
                 .scalar::<i64>()
                 .await?
+                .map(to_u64)
+                .transpose(),
+            Driver::MySql | Driver::MariaDb => {
+                let row = self
+                    .query("show global status like 'Threads_connected'")
+                    .use_write_connection()
+                    .select_one()
+                    .await?
+                    .ok_or_else(|| crate::error::fail("database server returned no open connection count"))?;
+                let count: String = row.try_get("Value")?;
+                let count = count.parse().map_err(|_| {
+                    crate::error::fail(format!(
+                        "database server returned an invalid open connection count: {count}"
+                    ))
+                })?;
+                Ok(Some(count))
             }
-            Driver::Sqlite => return Ok(None),
-        };
-        count.map(to_u64).transpose()
+            Driver::Sqlite => Ok(None),
+        }
     }
 
     async fn inspect_platform(&self) -> Result<PlatformInspection> {
