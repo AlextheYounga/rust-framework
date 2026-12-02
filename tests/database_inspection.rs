@@ -410,3 +410,45 @@ async fn postgres_requires_qualification_for_ambiguous_table_names() -> laravel:
     assert_eq!(db.inspect_table("reporting.events").await?.table.schema, "reporting");
     Ok(())
 }
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_reports_permissions_required_by_opt_in_counts() -> laravel::Result<()> {
+    use laravel::db::sqlx::postgres::PgConnectOptions;
+
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let admin = crate::support::fresh_database(&url, "laravel_inspection_permissions").await?;
+    let app = server_application(admin);
+    let manager = app.resolve::<DatabaseManager>().await;
+    let db = manager.default_connection()?;
+    db.query("create table private_reports (id bigint primary key)")
+        .statement()
+        .await?;
+    db.query("drop role if exists laravel_inspection_limited")
+        .statement()
+        .await?;
+    db.query("create role laravel_inspection_limited login password 'inspection-limited'")
+        .statement()
+        .await?;
+
+    let options = url
+        .parse::<PgConnectOptions>()?
+        .username("laravel_inspection_limited")
+        .password("inspection-limited")
+        .database("laravel_inspection_permissions");
+    let limited = server_application(ConnectionConfig::postgres(options));
+    let manager = limited.resolve::<DatabaseManager>().await;
+    let db = manager.default_connection()?;
+    db.inspect_database(DatabaseInspectionOptions::default()).await?;
+    let error = db
+        .inspect_database(DatabaseInspectionOptions {
+            counts: true,
+            ..DatabaseInspectionOptions::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.to_ascii_lowercase().contains("permission denied"), "{error}");
+    Ok(())
+}
