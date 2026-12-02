@@ -125,7 +125,7 @@ A `401` response carries `WWW-Authenticate: Bearer realm="mcp"`. Tools take `Aut
 <a name="tool-input"></a>
 ### Input
 
-A tool's plain parameters become its input. Their doc comments describe them, and `#[validate(..)]` and `#[serde(..)]` work as they do on a form's fields. An `Option` is optional, and an enum that derives `JsonSchema` limits the argument to its variants. Extractors, such as `Inject<T>`, `Section<T>`, `Auth<User>`, `Authenticated<User>`, `Progress`, and `mcp::Request`, aren't part of the input. Mark any other extractor, such as your own or a type alias, with `#[extract]`:
+A tool's plain parameters become its input. Their doc comments describe them, and `#[validate(..)]` and `#[serde(..)]` work as they do on a form's fields. An `Option` is optional, and an enum that derives `laravel::Enum` and `JsonSchema` limits the argument to its variants. Extractors, such as `Inject<T>`, `Section<T>`, `Auth<User>`, `Authenticated<User>`, `Progress`, and `mcp::Request`, aren't part of the input. Mark any other extractor, such as your own or a type alias, with `#[extract]`:
 
 ```rust
 #[mcp::tool]

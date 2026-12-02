@@ -35,7 +35,7 @@ pub async fn __extract<T: FromRequestParts<()>>(parts: &mut Parts) -> Result<T> 
 
 /// Decodes and validates a primitive's arguments into `T`, as a form request would.
 #[doc(hidden)]
-pub async fn __input<T: DeserializeOwned + ValidatesRequest>(parts: &Parts, arguments: Value) -> Result<T> {
+pub async fn __input<T: DeserializeOwned + ValidatesRequest + Send>(parts: &Parts, arguments: Value) -> Result<T> {
     let request = request_with(parts, arguments).await?;
 
     Ok(request.validate::<T>().await?)
@@ -43,7 +43,10 @@ pub async fn __input<T: DeserializeOwned + ValidatesRequest>(parts: &Parts, argu
 
 /// Decodes and validates a tool's arguments into a [`Valid<T>`].
 #[doc(hidden)]
-pub async fn __valid<T: DeserializeOwned + ValidatesRequest>(parts: &Parts, arguments: Value) -> Result<Valid<T>> {
+pub async fn __valid<T: DeserializeOwned + ValidatesRequest + Send>(
+    parts: &Parts,
+    arguments: Value,
+) -> Result<Valid<T>> {
     __input(parts, arguments).await.map(Valid)
 }
 

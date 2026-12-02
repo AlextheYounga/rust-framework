@@ -10,11 +10,9 @@ use crate::logs;
 
 const MAX_SCHEMA_TABLES: usize = 200;
 
-/// Transport-independent, read-only diagnostics for one Laravel application.
-#[derive(Clone, Debug)]
-pub struct Diagnostics {
-    app: Application,
-}
+/// Transport-independent, read-only diagnostics for the current Laravel application context.
+#[derive(Clone, Copy, Debug)]
+pub struct Diagnostics;
 
 impl Diagnostics {
     /// Create diagnostics after confirming that the application is local or under test.
@@ -24,7 +22,18 @@ impl Diagnostics {
     /// Returns an error when the application is not in the `local` or `testing` environment.
     pub fn new(app: &Application) -> Result<Self> {
         Self::authorize(app)?;
-        Ok(Self { app: app.clone() })
+        Ok(Self)
+    }
+
+    /// Create diagnostics for the current application context.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the current application is not in the `local` or `testing`
+    /// environment.
+    pub fn current() -> Result<Self> {
+        authorize_environment(&laravel::config().app.env)?;
+        Ok(Self)
     }
 
     /// Reject access outside explicitly authorized development environments.
@@ -33,13 +42,7 @@ impl Diagnostics {
     ///
     /// Returns an error when the application is not in the `local` or `testing` environment.
     pub fn authorize(app: &Application) -> Result<()> {
-        match app.config().app.env {
-            Environment::Local | Environment::Testing => Ok(()),
-            ref environment => bail!(
-                "Laravel Boost is development-only; APP_ENV is {} instead of local or testing",
-                environment.as_str()
-            ),
-        }
+        authorize_environment(&app.config().app.env)
     }
 
     /// Return application identity and locked Rust package versions without environment secrets.
@@ -48,7 +51,7 @@ impl Diagnostics {
     ///
     /// Returns an error when an existing `Cargo.lock` cannot be read.
     pub fn application_info(&self) -> Result<Value> {
-        let config = self.app.config();
+        let config = laravel::config();
         Ok(json!({
             "name": config.app.name,
             "environment": config.app.env.as_str(),
@@ -61,9 +64,8 @@ impl Diagnostics {
     /// Return the application's registered routes in registration order.
     pub fn routes(&self) -> Value {
         Value::Array(
-            self.app
-                .routes()
-                .iter()
+            laravel::routing::registered()
+                .into_iter()
                 .map(|route| {
                     json!({
                         "methods": route.methods,
@@ -79,7 +81,7 @@ impl Diagnostics {
 
     /// Return the console commands visible to this application.
     pub async fn commands(&self) -> Value {
-        let command = self.app.scope(async || laravel::console::commands()).await;
+        let command = laravel::console::commands();
         let mut entries = command
             .get_subcommands()
             .map(|command| {
@@ -96,7 +98,7 @@ impl Diagnostics {
 
     /// Return the configured database connection names and default connection.
     pub async fn database_connections(&self) -> Value {
-        let manager = self.app.resolve::<laravel::db::DatabaseManager>().await;
+        let manager = laravel::db::manager();
         json!({
             "default_connection": manager.default_connection_name(),
             "connections": manager.connection_names(),
@@ -115,7 +117,7 @@ impl Diagnostics {
         filter: Option<&str>,
         summary: bool,
     ) -> Result<Value> {
-        let manager = self.app.resolve::<laravel::db::DatabaseManager>().await;
+        let manager = laravel::db::manager();
         let connection_name = connection_name
             .map(str::to_owned)
             .unwrap_or_else(|| manager.default_connection_name());
@@ -236,18 +238,28 @@ impl Diagnostics {
         }
         Ok(format!(
             "{}/{}",
-            self.app.config().app.url.trim_end_matches('/'),
+            laravel::config().app.url.trim_end_matches('/'),
             path.trim_start_matches('/')
         ))
     }
 
     fn log_directory(&self) -> PathBuf {
-        let config = self.app.config();
+        let config = laravel::config();
         if config.logging.path.is_absolute() {
             config.logging.path.clone()
         } else {
             config.app.base_path.join(&config.logging.path)
         }
+    }
+}
+
+fn authorize_environment(environment: &Environment) -> Result<()> {
+    match environment {
+        Environment::Local | Environment::Testing => Ok(()),
+        environment => bail!(
+            "Laravel Boost is development-only; APP_ENV is {} instead of local or testing",
+            environment.as_str()
+        ),
     }
 }
 

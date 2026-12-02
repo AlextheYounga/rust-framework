@@ -51,7 +51,7 @@ The installer deliberately refuses to rewrite JSONC because doing so would disca
     "servers": {
       "laravel-boost": {
         "type": "local",
-        "command": ["cargo", "run", "--quiet", "--", "boost:start"],
+        "command": ["cargo", "run", "--quiet", "--", "mcp:start", "boost"],
         "protocol": "legacy"
       }
     }
@@ -63,16 +63,16 @@ Run `cargo run -- boost:update` after upgrading Boost to refresh only its manage
 
 ## Tools
 
-`boost:start` serves these tools over MCP stdio:
+Laravel Rust's native `mcp:start boost` command serves these tools over MCP stdio:
 
-- `application_info`
-- `list_routes`
-- `list_commands`
-- `database_connections`
-- `database_schema`
-- `read_log_entries`
-- `last_error`
-- `get_absolute_url`
+- `application-info`
+- `list-routes`
+- `list-commands`
+- `database-connections`
+- `database-schema`
+- `read-log-entries`
+- `last-error`
+- `get-absolute-url`
 
 The diagnostic API is independent of MCP and is also available through `laravel_boost::Diagnostics`.
 
@@ -82,4 +82,4 @@ Boost does not accept arbitrary SQL, return database rows, expose the environmen
 
 Every Boost entry point fails closed unless `APP_ENV` is exactly `local` or `testing`. Missing `APP_ENV` defaults to production in Laravel for Rust, so Boost remains unavailable until a development environment is selected explicitly.
 
-The current stdio adapter uses the official `rmcp` SDK. It intentionally owns no MCP registry, routing, authentication, or protocol abstraction and can be replaced by Laravel Rust's native MCP integration when that API is available.
+Boost builds on Laravel Rust's native MCP registry, tool macros, application context, stdio transport, testing API, and conformance-tested protocol implementation. The package owns only Boost diagnostics, installation, and agent resources.

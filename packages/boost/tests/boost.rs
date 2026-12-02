@@ -2,8 +2,8 @@ use std::fs;
 
 use laravel::Application;
 use laravel::config::Env;
-use laravel::testing::MakesConsoleRequests;
-use laravel_boost::{BoostServiceProvider, Diagnostics};
+use laravel::testing::prelude::*;
+use laravel_boost::{BoostServiceProvider, Diagnostics, boost_server};
 use serde_json::{Value, json};
 
 fn application(root: &std::path::Path) -> Application {
@@ -30,34 +30,57 @@ async fn provider_registers_commands_and_diagnostics_use_the_real_application() 
     )
     .unwrap();
     let app = application(directory.path());
-    let diagnostics = Diagnostics::new(&app).unwrap();
+    Diagnostics::new(&app).unwrap();
 
-    let info = diagnostics.application_info().unwrap();
-    assert_eq!(info["name"], "Bookings");
-    assert_eq!(info["packages"], json!([{"name": "axum", "version": "0.8.8"}]));
-    assert_eq!(
-        diagnostics.absolute_url(Some("/dashboard")).unwrap(),
-        "https://bookings.test/dashboard"
-    );
-    assert!(
-        diagnostics
-            .routes()
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|route| route["uri"] == "/health")
-    );
-
-    let commands = diagnostics.commands().await;
-    for command in ["boost:install", "boost:start", "boost:update"] {
+    app.scope(async || {
+        let diagnostics = Diagnostics::current().unwrap();
+        let info = diagnostics.application_info().unwrap();
+        assert_eq!(info["name"], "Bookings");
+        assert_eq!(info["packages"], json!([{"name": "axum", "version": "0.8.8"}]));
+        assert_eq!(
+            diagnostics.absolute_url(Some("/dashboard")).unwrap(),
+            "https://bookings.test/dashboard"
+        );
         assert!(
-            commands
+            diagnostics
+                .routes()
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|entry| entry["name"] == command)
+                .any(|route| route["uri"] == "/health")
         );
+
+        let commands = diagnostics.commands().await;
+        for command in ["boost:install", "boost:update", "mcp:start"] {
+            assert!(
+                commands
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["name"] == command)
+            );
+        }
+    })
+    .await;
+
+    let tools = app.mcp(boost_server).tools().await;
+    for tool in [
+        "application-info",
+        "database-connections",
+        "database-schema",
+        "get-absolute-url",
+        "last-error",
+        "list-commands",
+        "list-routes",
+        "read-log-entries",
+    ] {
+        tools.assert_listed(tool);
     }
+    app.mcp(boost_server)
+        .tool_named("application-info", json!({}))
+        .await
+        .assert_ok()
+        .assert_see("Bookings");
 }
 
 #[tokio::test]
@@ -98,7 +121,7 @@ async fn install_preserves_user_instructions_and_existing_mcp_servers() {
     assert_eq!(config["mcp"]["servers"]["existing"]["command"], json!(["existing"]));
     assert_eq!(
         config["mcp"]["servers"]["laravel-boost"]["command"],
-        json!(["cargo", "run", "--quiet", "--", "boost:start"])
+        json!(["cargo", "run", "--quiet", "--", "mcp:start", "boost"])
     );
     assert!(root.join(".agents/skills/laravel-rust-development/SKILL.md").is_file());
 }
@@ -145,12 +168,15 @@ async fn diagnostics_span_log_rotation_and_match_structured_error_levels() {
         ),
     )
     .unwrap();
-    let diagnostics = Diagnostics::new(&application(directory.path())).unwrap();
-
-    let recent = diagnostics.read_log_entries(3).unwrap();
-    assert_eq!(recent[0]["message"], "first failure");
-    assert_eq!(recent[2]["message"], "latest failure");
-    assert_eq!(diagnostics.last_error().unwrap().unwrap()["message"], "latest failure");
+    let app = application(directory.path());
+    app.scope(async || {
+        let diagnostics = Diagnostics::current().unwrap();
+        let recent = diagnostics.read_log_entries(3).unwrap();
+        assert_eq!(recent[0]["message"], "first failure");
+        assert_eq!(recent[2]["message"], "latest failure");
+        assert_eq!(diagnostics.last_error().unwrap().unwrap()["message"], "latest failure");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -168,11 +194,14 @@ async fn last_error_groups_multiline_text_logs_and_ignores_error_words_in_messag
         ),
     )
     .unwrap();
-    let diagnostics = Diagnostics::new(&application(directory.path())).unwrap();
-
-    let error = diagnostics.last_error().unwrap().unwrap();
-    assert_eq!(error["level"], "error");
-    assert!(error["message"].as_str().unwrap().contains("stack frame two"));
+    let app = application(directory.path());
+    app.scope(async || {
+        let diagnostics = Diagnostics::current().unwrap();
+        let error = diagnostics.last_error().unwrap().unwrap();
+        assert_eq!(error["level"], "error");
+        assert!(error["message"].as_str().unwrap().contains("stack frame two"));
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -185,8 +214,6 @@ async fn database_schema_reads_metadata_without_accepting_sql() {
             providers.add(BoostServiceProvider);
         })
         .create();
-    let diagnostics = Diagnostics::new(&app).unwrap();
-
     app.scope(async || {
         laravel::db::query!(
             "CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL); \
@@ -199,7 +226,15 @@ async fn database_schema_reads_metadata_without_accepting_sql() {
     })
     .await;
 
-    let schema = diagnostics.database_schema(None, Some("users"), false).await.unwrap();
+    let schema = app
+        .scope(async || {
+            Diagnostics::current()
+                .unwrap()
+                .database_schema(None, Some("users"), false)
+                .await
+                .unwrap()
+        })
+        .await;
     assert_eq!(schema["tables"].as_array().unwrap().len(), 1);
     assert_eq!(schema["tables"][0]["name"], "users");
     assert!(
@@ -227,8 +262,10 @@ async fn boost_fails_closed_outside_local_and_testing() {
         .await
         .assert_failed()
         .assert_error_output_contains("development-only");
-    app.command("boost:start")
+    let tools = app.mcp(boost_server).tools().await;
+    assert_eq!(tools.result().unwrap()["tools"], json!([]));
+    app.mcp(boost_server)
+        .tool_named("application-info", json!({}))
         .await
-        .assert_failed()
-        .assert_error_output_contains("development-only");
+        .assert_error_code(-32602);
 }

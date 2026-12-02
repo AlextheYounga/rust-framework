@@ -137,7 +137,7 @@ fn write_opencode(root: &Path) -> Result<()> {
         "laravel-boost".to_owned(),
         json!({
             "type": "local",
-            "command": ["cargo", "run", "--quiet", "--", "boost:start"],
+            "command": ["cargo", "run", "--quiet", "--", "mcp:start", "boost"],
             "protocol": "legacy"
         }),
     );

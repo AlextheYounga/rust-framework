@@ -21,7 +21,7 @@ mod weather {
         );
     }
 
-    #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, JsonSchema)]
+    #[derive(Debug, Default, Clone, Copy, serde::Serialize, serde::Deserialize, JsonSchema, laravel::Enum)]
     #[schemars(crate = "laravel::mcp::schemars")]
     #[serde(rename_all = "lowercase")]
     pub enum Units {
