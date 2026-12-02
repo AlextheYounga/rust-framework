@@ -21,6 +21,7 @@ use crate::str::Str;
 
 mod output;
 mod show;
+mod table;
 
 pub(crate) fn register(commands: &mut Commands) {
     commands
@@ -30,7 +31,8 @@ pub(crate) fn register(commands: &mut Commands) {
         .add::<Status>()
         .add::<Dump>()
         .add::<Wipe>()
-        .add::<show::Show>();
+        .add::<show::Show>()
+        .add::<table::Table>();
 }
 
 /// Drop all tables, views, and types.
