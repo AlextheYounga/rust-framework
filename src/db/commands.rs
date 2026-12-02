@@ -19,6 +19,7 @@ use crate::db::DatabaseManager;
 use crate::db::seeders::Seeders;
 use crate::str::Str;
 
+mod monitor;
 mod output;
 mod show;
 mod table;
@@ -32,7 +33,8 @@ pub(crate) fn register(commands: &mut Commands) {
         .add::<Dump>()
         .add::<Wipe>()
         .add::<show::Show>()
-        .add::<table::Table>();
+        .add::<table::Table>()
+        .add::<monitor::Monitor>();
 }
 
 /// Drop all tables, views, and types.
