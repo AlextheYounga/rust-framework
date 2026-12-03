@@ -58,8 +58,9 @@ use crate::error::{Error, Result};
 /// store can increment it in place. Every value arrives with a TTL, which is never zero.
 ///
 /// By default, `increment_or_add`, `touch`, `many`, and `put_many` call the required methods. A
-/// store may override them to do the work in one step. `compare_and_swap` fails by default, and
-/// [rate limiting](crate::rate_limit) needs it.
+/// store may override them to do the work in one step. `compare_and_forget` and
+/// `compare_and_swap` fail by default because they must be atomic; password resets need the former,
+/// and [rate limiting](crate::rate_limit) needs the latter.
 ///
 /// [Locks](super::Lock) are optional. A store supports them by implementing the five lock methods,
 /// from [`acquire_lock`](Self::acquire_lock) to [`lock_owner`](Self::lock_owner), which fail by
@@ -102,6 +103,27 @@ pub trait Store: Send + Sync + 'static {
     ///
     /// Fails when the store can't be written.
     fn forget(&self, key: &str) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Remove a key only when its value is `current`, and say whether it removed a value that
+    /// hadn't expired.
+    ///
+    /// Password resets need this operation to consume a token without deleting a replacement.
+    /// By default it fails, so a store that doesn't implement it can't support password resets.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store can't be read or written, or when it doesn't implement
+    /// `compare_and_forget`.
+    fn compare_and_forget(&self, key: &str, current: &str) -> impl Future<Output = Result<bool>> + Send {
+        let _ = current;
+        let key = key.to_owned();
+
+        async move {
+            Err(crate::error::fail(format!(
+                "the cache store can't compare and forget `{key}`, which password resets need"
+            )))
+        }
+    }
 
     /// Remove every value in the store, whatever its prefix. Locks stay held.
     ///
@@ -297,6 +319,10 @@ impl<S: Store> Store for Arc<S> {
         self.as_ref().forget(key).await
     }
 
+    async fn compare_and_forget(&self, key: &str, current: &str) -> Result<bool> {
+        self.as_ref().compare_and_forget(key, current).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.as_ref().flush().await
     }
@@ -371,6 +397,10 @@ impl Store for DiscardStore {
     }
 
     async fn forget(&self, _key: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn compare_and_forget(&self, _key: &str, _current: &str) -> Result<bool> {
         Ok(false)
     }
 
@@ -457,6 +487,7 @@ pub trait ErasedStore: Send + Sync {
     fn add<'a>(&'a self, key: &'a str, value: String, ttl: Duration) -> BoxFuture<'a, Result<bool>>;
     fn increment<'a>(&'a self, key: &'a str, by: i64) -> BoxFuture<'a, Result<Option<i64>>>;
     fn forget<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>>;
+    fn compare_and_forget<'a>(&'a self, key: &'a str, current: &'a str) -> BoxFuture<'a, Result<bool>>;
     fn flush(&self) -> BoxFuture<'_, Result<()>>;
     fn increment_or_add<'a>(&'a self, key: &'a str, by: i64, ttl: Duration) -> BoxFuture<'a, Result<i64>>;
     fn compare_and_swap<'a>(
@@ -496,6 +527,10 @@ impl<S: Store> ErasedStore for S {
 
     fn forget<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(Store::forget(self, key))
+    }
+
+    fn compare_and_forget<'a>(&'a self, key: &'a str, current: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(Store::compare_and_forget(self, key, current))
     }
 
     fn flush(&self) -> BoxFuture<'_, Result<()>> {

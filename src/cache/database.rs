@@ -249,6 +249,16 @@ impl Store for DatabaseStore {
         Ok(false)
     }
 
+    async fn compare_and_forget(&self, key: &str, current: &str) -> Result<bool> {
+        let removed = self
+            .values()?
+            .filter(col("key").eq(key) & col("value").eq(current) & col("expiration").gt(now()))
+            .delete()
+            .await?;
+
+        Ok(removed > 0)
+    }
+
     async fn flush(&self) -> Result<()> {
         self.values()?.delete().await?;
 

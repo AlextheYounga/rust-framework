@@ -141,6 +141,10 @@ impl Store for FailoverStore {
         self.attempt(|store| store.forget(key)).await
     }
 
+    async fn compare_and_forget(&self, key: &str, current: &str) -> Result<bool> {
+        self.attempt(|store| store.compare_and_forget(key, current)).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.attempt(|store| store.flush()).await
     }

@@ -116,9 +116,23 @@ async fn values_contract(app: &Application, prefix: &str) -> laravel::Result<()>
     cache.put("brief", true, Duration::from_millis(50)).await?;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(cache.get::<bool>("brief").await?, None);
+    assert!(!cache.compare_and_forget("brief", true).await?);
 
     assert!(cache.forget("a").await?);
     assert!(!cache.forget("a").await?);
+
+    cache.put("card", 1, MINUTE).await?;
+    assert!(!cache.compare_and_forget("card", 2).await?);
+    assert_eq!(cache.get::<i64>("card").await?, Some(1));
+    assert!(cache.compare_and_forget("card", 1).await?);
+    assert!(!cache.compare_and_forget("card", 1).await?);
+
+    cache.put("contested", "owned", MINUTE).await?;
+    let (first, second) = tokio::join!(
+        cache.compare_and_forget("contested", "owned"),
+        cache.compare_and_forget("contested", "owned"),
+    );
+    assert_eq!([first?, second?].into_iter().filter(|removed| *removed).count(), 1);
 
     let lock = cache.lock("reports", MINUTE);
     assert!(lock.acquire().await?);
