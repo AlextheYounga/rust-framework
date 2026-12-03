@@ -184,7 +184,8 @@ impl<U: Authenticatable> Passwords<U> {
     /// # Errors
     ///
     /// Fails when the provider or the cache fails, or with `send`'s error. If `send` fails, this
-    /// method deletes the token, so the user can ask for a new link right away.
+    /// method deletes the token it created, so the user can ask for a new link right away and a
+    /// newer link another request sent in the meantime keeps working.
     pub async fn send_reset_link_with<F, Fut>(&self, email: &str, send: F) -> Result<()>
     where
         F: FnOnce(U, String) -> Fut + Send,
@@ -207,10 +208,11 @@ impl<U: Authenticatable> Passwords<U> {
             hash: hmac::sign(self.encrypter.key(), [signed_value(&token, email)]),
             created: now,
         };
-        self.cache.put(&key, entry, LIFETIME).await?;
+        self.cache.put(&key, &entry, LIFETIME).await?;
 
         if let Err(error) = send(user, token).await {
-            if let Err(forget) = self.cache.forget(&key).await {
+            // Delete only the token this call created, not whatever the key holds now...
+            if let Err(forget) = self.cache.compare_and_forget(&key, &entry).await {
                 crate::foundation::telemetry::logging(
                     &forget,
                     || tracing::warn!(error = %forget, "deleting the unsent password reset token failed"),
@@ -233,6 +235,14 @@ impl<U: Authenticatable> Passwords<U> {
     ///
     /// Fails when the provider or the cache fails.
     pub async fn validate(&self, email: &str, token: &str) -> Result<Option<U>> {
+        Ok(self.checked(email, token).await?.map(|(user, _)| user))
+    }
+
+    /// The user who logs in as `email`, with their token's cache entry, if `token` is their
+    /// current reset token as [`validate`](Self::validate) checks it. `None` when the provider
+    /// doesn't find the user, or when the token is wrong, used, replaced, older than 60 minutes,
+    /// or was sent for another email.
+    async fn checked(&self, email: &str, token: &str) -> Result<Option<(U, Entry)>> {
         let Some(user) = self.provider.find_for_login(email).await? else {
             return Ok(None);
         };
@@ -240,16 +250,19 @@ impl<U: Authenticatable> Passwords<U> {
             return Ok(None);
         };
 
-        Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some(user))
+        Ok(super::signed(&self.encrypter, &signed_value(token, email), &entry.hash).then_some((user, entry)))
     }
 
     /// Resets the password of the user who logs in as `email`, if `token` is their current reset
     /// token as [`validate`](Self::validate) checks it, and returns the user.
     ///
-    /// `reset` hashes the password and deletes the token, so the link works once. It then stores
-    /// the hash with the provider's [`update_password`](super::UserProvider::update_password). The
-    /// new hash logs the user out of every session and remember cookie. The `database` and
-    /// `memory` session drivers also delete the user's stored sessions.
+    /// `reset` hashes the password and deletes the token, so the link works once. Of the
+    /// concurrent requests that checked the token, only the one whose token is still the stored
+    /// one deletes it, so a request whose token was replaced while it hashed the password
+    /// deletes neither the newer token nor its own. It then stores the hash with the provider's
+    /// [`update_password`](super::UserProvider::update_password). The new hash logs the user out
+    /// of every session and remember cookie. The `database` and `memory` session drivers also
+    /// delete the user's stored sessions.
     ///
     /// `reset` doesn't log the user in. To log them in, pass the returned user to
     /// [`Auth::login`](super::Auth::login).
@@ -266,13 +279,14 @@ impl<U: Authenticatable> Passwords<U> {
     /// fails. The token is deleted before the provider stores the hash, so if storing fails, the
     /// user needs a new link.
     pub async fn reset(&self, email: &str, token: &str, password: &Password) -> Result<U> {
-        let Some(user) = self.validate(email, token).await? else {
+        let Some((user, entry)) = self.checked(email, token).await? else {
             return Err(invalid());
         };
         let hash = hash::make(password).await?;
 
-        // Of the requests that checked the token, only the one that deletes it goes on...
-        if !self.cache.forget(&self.key(&user)?).await? {
+        // Of the requests that checked the token, only the one that deletes its own entry goes on...
+        let key = self.key(&user)?;
+        if !self.cache.compare_and_forget(&key, &entry).await? {
             return Err(invalid());
         }
 

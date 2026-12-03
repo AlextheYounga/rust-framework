@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use laravel::auth::{
 };
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
-use laravel::cache::{CacheManager, MemoryStore};
+use laravel::cache::{CacheManager, MemoryStore, Store};
 use laravel::container::Inject;
 use laravel::crypt::{Cipher, Encrypter};
 use laravel::foundation::ApplicationBuilder;
@@ -24,6 +24,7 @@ use laravel::validation::{Rule, Rules, Valid, ValidRequest, Validate, ValidatesR
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Notify;
 
 use self::login_page::show_login;
 use crate::support::failure;
@@ -180,6 +181,31 @@ async fn send_reset_link_while_mail_is_down(
 ) -> laravel::Result<Redirect> {
     passwords
         .send_reset_link_with(&form.email, async |_, _| {
+            Err(laravel::abort_with(503, "The mail server is down."))
+        })
+        .await?;
+
+    Ok(Redirect::back())
+}
+
+/// Lets a test pause and fail one send of a reset link from outside the request that sends it.
+#[derive(Clone, Default)]
+struct SendGate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+/// Sends a reset link that waits for the [`SendGate`] it injects, then fails, so a test can send
+/// another link while this one is between storing its token and failing to send it.
+async fn send_reset_link_that_fails_later(
+    gate: Inject<SendGate>,
+    passwords: Passwords<User>,
+    Valid(form): Valid<ForgotPassword>,
+) -> laravel::Result<Redirect> {
+    passwords
+        .send_reset_link_with(&form.email, async move |_, _| {
+            gate.entered.notify_one();
+            gate.release.notified().await;
             Err(laravel::abort_with(503, "The mail server is down."))
         })
         .await?;
@@ -448,6 +474,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_services(move |app| {
             app.instance_as(users);
+            app.instance(SendGate::default());
             app.singleton(|app| async move {
                 Ok(EmailTokens {
                     users: app.resolve::<Users>().await?,
@@ -505,6 +532,7 @@ fn configure(users: &Arc<Users>) -> ApplicationBuilder {
                         "/forgot-password-while-mail-is-down",
                         send_reset_link_while_mail_is_down,
                     );
+                    route.post("/forgot-password-that-fails-later", send_reset_link_that_fails_later);
                     route.get("/reset-password/{token}", show_reset_password);
                     route.post("/reset-password", reset_password);
                     route.post("/reset-password-and-log-in", reset_password_and_log_in);
@@ -1476,6 +1504,199 @@ async fn a_token_resets_once_when_requests_race() {
 
     let errors = [reset_error(&first), reset_error(&second)];
     assert_eq!(errors.iter().filter(|error| error.is_none()).count(), 1, "{errors:?}");
+}
+
+/// A memory cache store that pauses the next read of a password reset token's entry, so a test
+/// can hold a request between the read and the delete that consumes it.
+#[derive(Clone, Default)]
+struct PausingStore {
+    values: MemoryStore,
+    paused: Arc<AtomicBool>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl PausingStore {
+    /// Pause the next read of a password reset token's entry.
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Store for PausingStore {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        let value = self.values.get(key).await?;
+        if key.contains("password_reset") && self.paused.swap(false, Ordering::SeqCst) {
+            self.started.notify_one();
+            self.release.notified().await;
+        }
+
+        Ok(value)
+    }
+
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.values.put(key, value, ttl).await
+    }
+
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.values.add(key, value, ttl).await
+    }
+
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.values.increment(key, by).await
+    }
+
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.values.forget(key).await
+    }
+
+    async fn compare_and_forget(&self, key: &str, current: &str) -> laravel::Result<bool> {
+        self.values.compare_and_forget(key, current).await
+    }
+
+    async fn flush(&self) -> laravel::Result<()> {
+        self.values.flush().await
+    }
+}
+
+/// A custom store that implements the required cache operations, but not the atomic comparison
+/// password resets need.
+#[derive(Clone, Default)]
+struct NonAtomicStore(MemoryStore);
+
+impl Store for NonAtomicStore {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        self.0.get(key).await
+    }
+
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.0.put(key, value, ttl).await
+    }
+
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.0.add(key, value, ttl).await
+    }
+
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.0.increment(key, by).await
+    }
+
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.0.forget(key).await
+    }
+
+    async fn flush(&self) -> laravel::Result<()> {
+        self.0.flush().await
+    }
+}
+
+#[tokio::test]
+async fn a_store_without_atomic_token_consumption_cant_reset_a_password() {
+    let users = Arc::new(Users::default());
+    let app = configure(&users)
+        .booted(|app| async move {
+            app.resolve::<CacheManager>()
+                .await?
+                .add_store("memory", NonAtomicStore::default());
+            laravel::Result::Ok(())
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let (token, email) = reset_link(&app, "taylor@example.com").await.expect("a link is sent");
+
+    reset(&app, &token, &email, "new-password")
+        .await
+        .assert_internal_server_error();
+
+    log_in(&app, "secret-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+    log_in(&app, "new-password", false).await.assert_invalid(&["email"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_reset_doesnt_consume_a_replacement_token() {
+    let users = Arc::new(Users::default());
+    let store = PausingStore::default();
+    let app = configure(&users)
+        .booted({
+            let store = store.clone();
+            |app| async move {
+                app.resolve::<CacheManager>().await?.add_store("memory", store);
+                laravel::Result::Ok(())
+            }
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    let (token, email) = reset_link(&app, "taylor@example.com").await.expect("a link is sent");
+
+    // Hold a first request between reading the token's entry and consuming it.
+    store.pause();
+    let stale = {
+        let (app, token, email) = (app.clone(), token.clone(), email.clone());
+        tokio::spawn(async move { reset(&app, &token, &email, "first-password").await })
+    };
+    store.started.notified().await;
+
+    // Another request consumes the token, and a new link replaces it.
+    assert_eq!(reset_error(&reset(&app, &token, &email, "second-password").await), None);
+    let (replacement, _) = reset_link(&app, "taylor@example.com")
+        .await
+        .expect("a new link is sent");
+    assert_ne!(replacement, token);
+
+    store.release.notify_one();
+    let stale = stale.await.unwrap();
+
+    // The held request can't spend its stale token, and it didn't consume the replacement.
+    assert_eq!(reset_error(&stale).as_deref(), Some(INVALID_TOKEN));
+    log_in(&app, "second-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+    log_in(&app, "first-password", false).await.assert_invalid(&["email"]);
+
+    // The replacement link still resets the password.
+    assert_eq!(
+        reset_error(&reset(&app, &replacement, &email, "third-password").await),
+        None
+    );
+    log_in(&app, "third-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_send_deletes_only_its_own_token() {
+    let (app, _) = with_taylor().await;
+    let gate = app.scope(async || laravel::resolve::<SendGate>().await).await.unwrap();
+
+    // Ask for a link whose send waits for the test, then fails.
+    let pending = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            app.post("/forgot-password-that-fails-later")
+                .form(json!({ "email": "taylor@example.com" }))
+                .await
+        })
+    };
+    gate.entered.notified().await;
+
+    // While that send is in flight, the resend window passes and another link is sent.
+    app.travel(61.seconds());
+    let (newer, email) = reset_link(&app, "taylor@example.com")
+        .await
+        .expect("a new link is sent");
+
+    gate.release.notify_one();
+    pending.await.unwrap().assert_status(503);
+
+    // The failed send deleted only its own token, so the newer link still resets the password.
+    assert_eq!(reset_error(&reset(&app, &newer, &email, "new-password").await), None);
+    log_in(&app, "new-password", false)
+        .await
+        .assert_redirect_to("http://localhost/dashboard");
 }
 
 #[test]
