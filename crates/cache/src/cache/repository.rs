@@ -449,6 +449,42 @@ impl Repository {
         Ok(removed)
     }
 
+    /// Remove a key only when its stored value is still `current`, encoded as JSON, and say
+    /// whether it removed a value that hadn't expired.
+    ///
+    /// Another writer may have replaced the value since it was read. Then the key keeps that
+    /// newer value, and this returns `false`. Password resets consume their tokens this way, so
+    /// a request that was already replaced deletes neither the newer token nor its own.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the store can't be read or written, or when `current` can't be encoded.
+    ///
+    /// # Panics
+    ///
+    /// Panics outside an application context.
+    pub async fn compare_and_forget<T: Serialize>(&self, key: &str, current: T) -> Result<bool> {
+        let context = context();
+        let current = self.encode(key, &current)?;
+        let prefixed = self.key(key);
+        let span = self.span("cache.remove", Some(key));
+        let removed = self
+            .trace(&span, self.store.compare_and_forget(&prefixed, &current))
+            .await?;
+        self.forget_memoized(&context, [prefixed.as_str()]);
+
+        span.in_scope(|| {
+            tracing::debug!(
+                target: TARGET,
+                store = %self.name,
+                key,
+                "Cache key forgotten",
+            );
+        });
+
+        Ok(removed)
+    }
+
     /// Give a value that hasn't expired a new lifetime, `ttl` from now, without rewriting it,
     /// and say whether the key had a value. A zero lifetime removes the key instead.
     ///

@@ -101,6 +101,25 @@ pub(crate) async fn store_contract(app: &Application, cache: &Repository) -> lar
     assert!(cache.forget("long").await?);
     assert!(!cache.has("long").await?);
 
+    cache.put("card", 1, MINUTE).await?;
+    assert!(
+        !cache.compare_and_forget("card", 2).await?,
+        "a different value isn't removed"
+    );
+    assert!(cache.has("card").await?, "a failed compare keeps the value");
+    assert!(cache.compare_and_forget("card", 1).await?);
+    assert!(!cache.has("card").await?);
+    assert!(
+        !cache.compare_and_forget("card", 1).await?,
+        "a missing key isn't removed"
+    );
+    cache.put("stale", "old", Duration::from_secs(1)).await?;
+    app.travel(Duration::from_secs(1));
+    assert!(
+        !cache.compare_and_forget("stale", "old").await?,
+        "an expired value isn't removed"
+    );
+
     assert_eq!(cache.increment_or_add("hits", 1, MINUTE).await?, 1);
     assert_eq!(cache.increment_or_add("hits", 2, HOUR).await?, 3);
     assert_eq!(cache.increment_or_add("stock", -1, MINUTE).await?, -1);
@@ -857,6 +876,12 @@ async fn lock_names_carry_the_prefix_and_stores_without_locks_fail() -> laravel:
         assert!(!plain.touch("missing", MINUTE).await?);
         assert_eq!(plain.increment_or_add("count", 2, MINUTE).await?, 2);
         assert_eq!(plain.increment_or_add("count", 2, MINUTE).await?, 4);
+        let unsupported = plain.compare_and_forget("a", 1).await.unwrap_err();
+        assert_eq!(
+            unsupported.to_string(),
+            "the cache store can't compare and forget `laravel_cache_a`, which password resets need"
+        );
+        assert_eq!(plain.get::<i64>("a").await?, Some(1));
         let unsupported = plain.lock("reports", MINUTE).acquire().await.unwrap_err();
         assert!(unsupported.to_string().contains("doesn't support locks"));
         Ok(())

@@ -31,6 +31,10 @@ impl ErasedStore for LazyStore {
         Box::pin(async move { self.get().await?.forget(key).await })
     }
 
+    fn compare_and_forget<'a>(&'a self, key: &'a str, current: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { self.get().await?.compare_and_forget(key, current).await })
+    }
+
     fn flush(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { self.get().await?.flush().await })
     }

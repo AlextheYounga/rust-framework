@@ -126,6 +126,18 @@ impl Store for MemoryStore {
             .is_some_and(|entry| entry.is_live(now)))
     }
 
+    async fn compare_and_forget(&self, key: &str, current: &str) -> Result<bool> {
+        let now = crate::clock::system_now();
+        let mut entries = self.entries();
+        if entries.live(key, now).is_none_or(|entry| entry.value != current) {
+            return Ok(false);
+        }
+
+        entries.values.remove(key);
+
+        Ok(true)
+    }
+
     async fn flush(&self) -> Result<()> {
         self.entries().values.clear();
 

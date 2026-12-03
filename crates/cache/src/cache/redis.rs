@@ -40,6 +40,15 @@ static COMPARE_AND_SWAP: LazyLock<Script> = LazyLock::new(|| {
     )
 });
 
+static COMPARE_AND_FORGET: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"if redis.call('get', KEYS[1]) == ARGV[1] then
+            return redis.call('del', KEYS[1])
+        end
+        return 0",
+    )
+});
+
 static RELEASE_LOCK: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r"if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end
@@ -136,6 +145,17 @@ impl Store for RedisStore {
 
     async fn forget(&self, key: &str) -> Result<bool> {
         Ok(self.connection()?.del(key).await.map_err(self.failed())? > 0)
+    }
+
+    async fn compare_and_forget(&self, key: &str, current: &str) -> Result<bool> {
+        let removed: i64 = COMPARE_AND_FORGET
+            .key(key)
+            .arg(current)
+            .invoke_async(&mut self.connection()?)
+            .await
+            .map_err(self.failed())?;
+
+        Ok(removed > 0)
     }
 
     async fn flush(&self) -> Result<()> {
