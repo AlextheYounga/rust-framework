@@ -143,7 +143,7 @@ pub async fn reset_password(
 
 Make the email field read-only, with `autocomplete="username"`, so a password manager saves the new password for that account.
 
-`reset` verifies the reset token, stores the new password, and returns the user. Each reset token is single-use and valid for 60 minutes. If a reset token is invalid or expired, `reset` returns a validation error on the `email` field with the message `"This password reset token is invalid."`, so display errors for that field. Like [changing a password](authentication.md#changing-a-password), a reset logs the user out on every device.
+`reset` verifies the reset token, stores the new password, and returns the user. Each reset token is single-use and valid for 60 minutes. If the stored token changes before a reset consumes it, that reset fails without deleting the replacement token or updating the password. If a reset token is invalid or expired, `reset` returns a validation error on the `email` field with the message `"This password reset token is invalid."`, so display errors for that field. Like [changing a password](authentication.md#changing-a-password), a reset logs the user out on every device.
 
 <a name="logging-in-after-a-reset"></a>
 ### Logging the user in after a reset
