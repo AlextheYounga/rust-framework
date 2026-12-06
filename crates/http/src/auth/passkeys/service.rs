@@ -39,7 +39,6 @@ type HmacSha256 = Hmac<Sha256>;
 struct RegistrationState<Id> {
     session_id: String,
     user_id: Id,
-    name: String,
     state: PasskeyRegistration,
 }
 
@@ -136,14 +135,13 @@ impl<U: PasskeyUser> Passkeys<U> {
     ///
     /// # Errors
     ///
-    /// Fails for a guest, stale authentication, invalid name, exceeded rate limit, persistence
+    /// Fails for a guest, stale authentication, exceeded rate limit, persistence
     /// failure, or invalid WebAuthn configuration.
-    pub async fn start_registration(&self, name: &str) -> Result<CreationChallengeResponse> {
+    pub async fn start_registration(&self) -> Result<CreationChallengeResponse> {
         let user = self.current_user().await?;
         self.user_rate_limit("registration", "start", &user.auth_id(), self.config.registration_limit)
             .await?;
         self.require_recent()?;
-        validate_name(name)?;
         let credentials = self.store.for_user(&user.auth_id()).await?;
         let excluded = (!credentials.is_empty()).then(|| {
             credentials
@@ -165,7 +163,6 @@ impl<U: PasskeyUser> Passkeys<U> {
             &RegistrationState {
                 session_id: self.session.id(),
                 user_id: user.auth_id(),
-                name: name.to_owned(),
                 state,
             },
         )
@@ -178,9 +175,13 @@ impl<U: PasskeyUser> Passkeys<U> {
     ///
     /// # Errors
     ///
-    /// Fails when the ceremony is missing, expired, replayed, invalid, or belongs to another
-    /// session or user; when the credential already exists; or when cache or persistence fails.
-    pub async fn finish_registration(&self, response: &RegisterPublicKeyCredential) -> Result<StoredPasskey<U::Id>> {
+    /// Fails for a guest, stale authentication, an invalid name, exceeded rate limit, an invalid
+    /// ceremony or credential, or a cache or persistence failure.
+    pub async fn finish_registration(
+        &self,
+        name: &str,
+        response: &RegisterPublicKeyCredential,
+    ) -> Result<StoredPasskey<U::Id>> {
         let user = self.current_user().await?;
         self.user_rate_limit(
             "registration",
@@ -189,12 +190,13 @@ impl<U: PasskeyUser> Passkeys<U> {
             self.config.registration_limit,
         )
         .await?;
+        self.require_recent()?;
+        validate_name(name)?;
         let state: RegistrationState<U::Id> = self.take_state(REGISTRATION_SESSION).await?;
         self.assert_session(&state.session_id)?;
         if user.auth_id() != state.user_id {
             return Err(invalid());
         }
-        self.require_recent()?;
         let credential = self
             .webauthn
             .finish_passkey_registration(response, &state.state)
@@ -204,7 +206,7 @@ impl<U: PasskeyUser> Passkeys<U> {
         }
 
         self.store
-            .create(&state.user_id, &state.name, credential)
+            .create(&state.user_id, name, credential)
             .await?
             .ok_or_else(invalid)
     }

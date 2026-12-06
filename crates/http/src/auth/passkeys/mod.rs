@@ -1,5 +1,6 @@
 //! WebAuthn passkey registration, authentication, confirmation, and credential management.
 
+pub mod browser;
 mod config;
 mod service;
 mod store;

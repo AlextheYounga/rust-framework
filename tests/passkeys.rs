@@ -5,11 +5,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hmac::{Hmac, KeyInit, Mac};
+use laravel::auth::passkeys::browser::{self, AuthenticationRequest};
 use laravel::auth::passkeys::{
     AuthenticationResult, CredentialID, Passkey, PasskeyConfig, PasskeyStore, PasskeyUser, Passkeys,
     PublicKeyCredential, RegisterPublicKeyCredential, StoredPasskey,
 };
-use laravel::auth::{Auth, Authenticatable, UserProvider};
+use laravel::auth::{Auth, Authenticatable, RedirectIfAuthenticated, UserProvider};
 use laravel::axum::Json;
 use laravel::container::Inject;
 use laravel::foundation::Application;
@@ -17,7 +18,7 @@ use laravel::hash::PasswordHash;
 use laravel::http::NoContent;
 use laravel::rate_limit::Limit;
 use laravel::testing::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::Sha256;
 use uuid::Uuid;
 use webauthn_authenticator_rs::prelude::{Url, WebauthnAuthenticator};
@@ -182,16 +183,14 @@ async fn login_as_second_user(auth: Auth<User>, users: Inject<Users>) -> laravel
 }
 
 async fn registration_options(passkeys: Passkeys<User>) -> laravel::Result<Json<Value>> {
-    Ok(Json(serde_json::to_value(
-        passkeys.start_registration("Laptop").await?,
-    )?))
+    Ok(Json(serde_json::to_value(passkeys.start_registration().await?)?))
 }
 
 async fn register(
     passkeys: Passkeys<User>,
     Json(response): Json<RegisterPublicKeyCredential>,
 ) -> laravel::Result<NoContent> {
-    passkeys.finish_registration(&response).await?;
+    passkeys.finish_registration("Laptop", &response).await?;
     Ok(NoContent)
 }
 
@@ -207,6 +206,16 @@ async fn authenticate(
     let verified = passkeys.finish_authentication(&response).await?;
     auth.login(verified.user()).await?;
     Ok(NoContent)
+}
+
+async fn browser_login(
+    auth: Auth<User>,
+    passkeys: Passkeys<User>,
+    Json(request): Json<AuthenticationRequest>,
+) -> laravel::Result<Json<Value>> {
+    let verified = passkeys.finish_authentication(&request.credential).await?;
+    auth.login(verified.user()).remember(request.remember).await?;
+    Ok(Json(json!({ "redirect": "/dashboard" })))
 }
 
 async fn list_credentials(passkeys: Passkeys<User>) -> laravel::Result<Json<Vec<String>>> {
@@ -288,6 +297,12 @@ fn app_with_config(config: PasskeyConfig) -> (Application, Arc<Credentials>) {
                 route.post("/passkeys/register", register);
                 route.get("/passkeys/authenticate", authentication_options);
                 route.post("/passkeys/authenticate", authenticate);
+                route.get("/user/passkeys/options", browser::registration_options::<User>);
+                route.post("/user/passkeys", browser::register::<User>);
+                route.middleware(RedirectIfAuthenticated).group(|route| {
+                    route.get("/passkeys/login/options", browser::authentication_options::<User>);
+                    route.post("/passkeys/login", browser_login);
+                });
                 route.get("/passkeys/confirm", confirmation_options);
                 route.post("/passkeys/confirm", confirm);
                 route.patch("/passkeys", rename_credential);
@@ -301,40 +316,64 @@ fn app_with_config(config: PasskeyConfig) -> (Application, Arc<Credentials>) {
 }
 
 #[tokio::test]
-async fn a_real_virtual_authenticator_registers_and_logs_in_discoverably() {
+async fn a_virtual_authenticator_registers_and_logs_in_using_the_laravel_browser_contract() {
     let (app, stored) = app(Duration::from_secs(60));
     let mut authenticator = SoftPasskey::new(true);
     let login = app.post("/login").await;
     login.assert_no_content();
-    let options_response = app.get("/passkeys/register").with_cookies_from(&login).await;
-    options_response.assert_ok();
-    let options = serde_json::from_value(options_response.json()).expect("registration options deserialize");
+    let options_response = app.get("/user/passkeys/options").with_cookies_from(&login).await;
+    options_response.assert_ok().assert_header("cache-control", "no-store");
+    let mut options = options_response.json()["options"].clone();
+    assert_eq!(options["authenticatorSelection"]["residentKey"], "required");
+    assert_eq!(options["authenticatorSelection"]["requireResidentKey"], true);
+    // SoftPasskey signs genuine WebAuthn credentials but cannot store discoverable credentials.
+    options["authenticatorSelection"]["residentKey"] = json!("discouraged");
+    options["authenticatorSelection"]["requireResidentKey"] = json!(false);
+    let options = serde_json::from_value(json!({ "publicKey": options })).expect("registration options deserialize");
     let registration = authenticator
         .do_registration(Url::parse(ORIGIN).expect("valid origin"), options)
         .expect("the virtual authenticator registers");
-    let registered = app
-        .post("/passkeys/register")
+    app.post("/user/passkeys")
         .with_cookies_from(&options_response)
-        .json(&registration)
+        .json(json!({ "name": "", "credential": registration }))
+        .await
+        .assert_unprocessable()
+        .assert_json_path("errors.name.0", "The name must contain between 1 and 100 characters.");
+    let registered = app
+        .post("/user/passkeys")
+        .with_cookies_from(&options_response)
+        .json(json!({ "name": "Laptop", "credential": registration }))
         .await;
-    registered.assert_no_content();
-    assert_eq!(stored.0.lock().unwrap_or_else(PoisonError::into_inner).len(), 1);
+    let credential_id = {
+        let credentials = stored.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(credentials.len(), 1);
+        credentials[0].credential_id().clone()
+    };
+    registered
+        .assert_ok()
+        .assert_exact_json(json!({ "id": URL_SAFE_NO_PAD.encode(&credential_id), "name": "Laptop" }));
 
-    let options_response = app.get("/passkeys/authenticate").await;
-    let credential_id = stored.0.lock().unwrap_or_else(PoisonError::into_inner)[0]
-        .credential_id()
-        .clone();
-    let options = discoverable_options(options_response.json(), &credential_id);
+    let options_response = app.get("/passkeys/login/options").await;
+    options_response.assert_ok().assert_header("cache-control", "no-store");
+    assert_eq!(options_response.json()["options"]["allowCredentials"], json!([]));
+    let options = discoverable_options(
+        json!({ "publicKey": options_response.json()["options"] }),
+        &credential_id,
+    );
     let mut assertion = authenticator
         .do_authentication(Url::parse(ORIGIN).expect("valid origin"), options)
         .expect("the virtual authenticator authenticates");
     assertion.response.user_handle = Some(user_handle(1).as_bytes().to_vec());
     let authenticated = app
-        .post("/passkeys/authenticate")
+        .post("/passkeys/login")
         .with_cookies_from(&options_response)
-        .json(&assertion)
+        .json(json!({ "credential": assertion, "remember": true }))
         .await;
-    authenticated.assert_no_content().assert_authenticated();
+    authenticated
+        .assert_ok()
+        .assert_exact_json(json!({ "redirect": "/dashboard" }))
+        .assert_authenticated()
+        .assert_cookie_present("remember_web");
     assert_ne!(
         options_response.cookie("laravel_session"),
         authenticated.cookie("laravel_session"),

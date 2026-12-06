@@ -565,62 +565,33 @@ The contract lists and finds `StoredPasskey` values, creates globally unique cre
 
 Registration requires a logged-in user and recent authentication. A password or explicit `Auth::login` records recent authentication automatically. After verifying another trusted factor yourself, call `record_recent_authentication`.
 
-Thin JSON handlers start and finish registration:
-
-```rust
-use laravel::auth::passkeys::{Passkeys, RegisterPublicKeyCredential};
-use laravel::axum::Json;
-use laravel::http::NoContent;
-
-async fn registration_options(
-    passkeys: Passkeys<User>,
-) -> laravel::Result<Json<serde_json::Value>> {
-    let options = passkeys.start_registration("MacBook Pro").await?;
-    Ok(Json(serde_json::to_value(options)?))
-}
-
-async fn register(
-    passkeys: Passkeys<User>,
-    Json(response): Json<RegisterPublicKeyCredential>,
-) -> laravel::Result<NoContent> {
-    passkeys.finish_registration(&response).await?;
-    Ok(NoContent)
-}
-```
-
-Take the credential name from validated application input rather than hard-coding it. Laravel excludes the user's existing credential IDs and the store's unique constraint prevents one credential from being attached to two accounts.
+Call `passkeys.start_registration().await?` to get the creation options, then call `passkeys.finish_registration(&name, &credential).await?` with the name and credential submitted by the browser. Laravel validates the name, excludes the user's existing credential IDs from the ceremony, and relies on the store's unique constraint to prevent a credential from being attached to two accounts.
 
 <a name="passwordless-login-with-passkeys"></a>
 ### Passwordless login
 
-Discoverable authentication starts without a username, preventing account enumeration. Finishing it returns a verified user but deliberately does not create a session. This lets an application preserve any additional authentication pipeline before calling the existing guard:
+Discoverable authentication starts without a username, preventing account enumeration. Finishing it returns a verified user but deliberately does not create a session. The following login handler accepts the `@laravel/passkeys` request and leaves room for any additional authentication your application requires:
 
 ```rust
-use laravel::auth::{Auth, passkeys::{Passkeys, PublicKeyCredential}};
+use laravel::auth::{Auth, passkeys::{Passkeys, browser::AuthenticationRequest}};
 use laravel::axum::Json;
-use laravel::http::NoContent;
+use serde_json::{Value, json};
 
-async fn authentication_options(
-    passkeys: Passkeys<User>,
-) -> laravel::Result<Json<serde_json::Value>> {
-    Ok(Json(serde_json::to_value(passkeys.start_authentication().await?)?))
-}
-
-async fn authenticate(
+async fn passkey_login(
     auth: Auth<User>,
     passkeys: Passkeys<User>,
-    Json(response): Json<PublicKeyCredential>,
-) -> laravel::Result<NoContent> {
-    let verified = passkeys.finish_authentication(&response).await?;
+    Json(request): Json<AuthenticationRequest>,
+) -> laravel::Result<Json<Value>> {
+    let verified = passkeys.finish_authentication(&request.credential).await?;
 
     // Run any application-defined additional authentication here.
-    auth.login(verified.user()).await?;
+    auth.login(verified.user()).remember(request.remember).await?;
 
-    Ok(NoContent)
+    Ok(Json(json!({ "redirect": "/dashboard" })))
 }
 ```
 
-`Auth::login` retains its normal behavior: it rotates the session ID and CSRF token and can create a remember cookie with `.remember(true)`.
+`Auth::login` rotates the session ID and CSRF token and issues a remember cookie when requested. Return a JSON object on success; `redirect` is optional and tells the browser where to navigate.
 
 <a name="confirming-identity-with-a-passkey"></a>
 ### Identity confirmation
@@ -651,40 +622,33 @@ Listing and renaming require authentication. Revocation additionally requires re
 <a name="passkey-browser-integration"></a>
 ### Browser integration
 
-Modern browsers can convert WebAuthn's base64url JSON directly. The completion requests must include the same CSRF header as other `web` routes:
+Install the official browser client with `npm install @laravel/passkeys`. Mount the following routes inside your `routing.web(...)` group. These paths match the package defaults; applications with different paths can pass a `routes` override to the client.
 
-```js
-const csrf = document.querySelector('meta[name="csrf-token"]').content;
+```rust
+use laravel::auth::{Authenticate, RedirectIfAuthenticated, passkeys::browser};
 
-const options = await fetch('/passkeys/register').then(response => response.json());
-const credential = await navigator.credentials.create({
-    publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey),
+route.middleware(Authenticate).group(|route| {
+    route.get("/user/passkeys/options", browser::registration_options::<User>);
+    route.post("/user/passkeys", browser::register::<User>);
 });
-
-await fetch('/passkeys/register', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf },
-    body: JSON.stringify(credential.toJSON()),
+route.middleware(RedirectIfAuthenticated).group(|route| {
+    route.get("/passkeys/login/options", browser::authentication_options::<User>);
+    route.post("/passkeys/login", passkey_login);
 });
 ```
 
-Authentication uses the corresponding request-options converter:
-
 ```js
-const options = await fetch('/passkeys/authenticate').then(response => response.json());
-const credential = await navigator.credentials.get({
-    publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey),
-    mediation: options.mediation,
-});
+import { Passkeys } from '@laravel/passkeys';
 
-await fetch('/passkeys/authenticate', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': csrf },
-    body: JSON.stringify(credential.toJSON()),
-});
+// From an authenticated user's security settings:
+await Passkeys.register({ name: 'MacBook Pro' });
+
+// From the guest login page:
+const { redirect } = await Passkeys.verify({ remember: true });
+if (redirect) window.location.assign(redirect);
 ```
 
-Use `autocomplete="username webauthn"` on the username field when enabling conditional UI. Applications supporting browsers without the JSON conversion methods can perform the same base64url conversion in their frontend adapter; no backend changes are necessary.
+The client sends the [CSRF token](csrf.md#javascript-and-inertia) from a `csrf-token` meta tag or the `XSRF-TOKEN` cookie set by the `web` group. For passkey autofill, use `Passkeys.autofill()` and add `autocomplete="username webauthn"` to the username input.
 
 <a name="passkey-security-and-deployment"></a>
 ### Security and deployment
