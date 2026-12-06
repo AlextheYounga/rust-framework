@@ -9,7 +9,7 @@ use futures_util::TryStreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 
-use super::compile::{Conflict, Returning, Sql, Statement, compile};
+use super::compile::{Conflict, Returning, Sql, Statement, compile, whole_table};
 use super::expr::{
     Aggregate, ColumnName, ColumnRef, Direction, Expr, ExprKind, IntoColumn, IntoExpr, Order, Selection, Source,
     SourceKind, Values, col,
@@ -19,6 +19,7 @@ use crate::Result;
 use crate::db::identifier::push_quoted;
 use crate::db::sqlx::AssertSqlSafe;
 use crate::db::{AnyConnection, AnyQuery, AnyRow, Decode, Driver, FromRow, RowReader, read};
+use crate::error::ErrorInternals as _;
 
 /// The error a query returns when it needs a row and no row matches, such as [`Builder::sole`].
 ///
@@ -903,6 +904,7 @@ impl Builder {
                 let update = Statement::Update {
                     query: &matching,
                     values: &values,
+                    returning: false,
                 };
                 execution.query(update).update().await?;
             }
@@ -922,7 +924,7 @@ impl<M> Builder<M> {
             table: &self.select.from,
             rows: std::slice::from_ref(row),
             conflict: Conflict::Fail,
-            returning: Returning::Row,
+            returning: Returning::Row(&self.select.columns),
         });
         let reader = query.row_reader();
         async move {
@@ -959,8 +961,25 @@ impl<M> Builder<M> {
         let query = self.prepare(Statement::Update {
             query: &self.select,
             values: &values,
+            returning: false,
         });
         async move { query.update().await }
+    }
+
+    /// Update matching rows with `values` and return the first updated row as `T`, or `None` when
+    /// no row matched. Only PostgreSQL and SQLite support `UPDATE ... RETURNING`.
+    #[track_caller]
+    pub(super) fn update_returning_first<T: FromRow>(
+        &self,
+        mut values: Values,
+    ) -> impl Future<Output = Result<Option<T>>> + use<M, T> {
+        self.timestamps.updating(&mut values);
+        let query = self.prepare(Statement::Update {
+            query: &self.select,
+            values: &values,
+            returning: true,
+        });
+        async move { query.update_returning_as::<T>().await }
     }
 
     /// Delete matching rows and return how many were deleted.
@@ -975,14 +994,16 @@ impl<M> Builder<M> {
     /// `truncate` deletes the rows and resets the counter in a transaction or savepoint.
     ///
     /// # Errors
-    /// Fails when the query's source isn't a table or when the query fails. On SQLite, also fails
-    /// when the transaction cannot start or a transaction guard rejects it.
+    /// Fails when the query's source isn't a table, when the query has a filter, a join, `having`,
+    /// an order, a limit, or an offset, or when the query fails. On SQLite, also fails when the
+    /// transaction cannot start or a transaction guard rejects it.
     #[track_caller]
     pub fn truncate(&self) -> impl Future<Output = Result<()>> + use<M> {
         let execution = self.execution();
         let query = self.select.clone();
         async move {
             let execution = execution?;
+            whole_table(&query).map_err(|error| error.at(execution.location))?;
             let truncate = || execution.query(Statement::Truncate(&query.from));
             if execution.connection.driver() == Driver::Sqlite
                 && let SourceKind::Table { name, .. } = &query.from.0
@@ -1100,8 +1121,9 @@ impl<M> Builder<M> {
         query
     }
 
-    /// Select one aggregate. Distinct rows, groups, `having`, limits, and offsets change
-    /// which rows the aggregate sees, so those queries become a derived table.
+    /// Select one aggregate. Distinct rows, groups, `having`, limits, and offsets change which
+    /// rows the aggregate sees, so those queries become a derived table. A locked query on a
+    /// database with row locks does too, because PostgreSQL rejects a lock beside an aggregate.
     #[track_caller]
     fn aggregate(
         &self,
@@ -1118,8 +1140,12 @@ impl<M> Builder<M> {
                 || !query.having.is_empty()
                 || query.limit.is_some()
                 || query.offset.is_some();
+            let lock_subquery = !derived && query.lock.is_some() && execution.connection.driver() != Driver::Sqlite;
             resolve_union_columns(&execution, &mut query, &mut expr).await?;
-            if derived {
+            if derived || lock_subquery {
+                if lock_subquery {
+                    query.columns.clear();
+                }
                 // A model query returns its table's columns, so distinct rows are distinct models...
                 if query.distinct
                     && query.group_by.is_empty()
@@ -1128,8 +1154,8 @@ impl<M> Builder<M> {
                     query.columns.insert(0, col(format!("{table}.*")).into());
                 }
                 if query.columns.is_empty() && (!query.distinct || !query.group_by.is_empty()) {
-                    // Each group already contributes one row. Repeating a bound grouping expression
-                    // in the select list would give PostgreSQL two different parameters.
+                    // Each group already contributes one row. Repeating a bound grouping expression...
+                    // in the select list would give PostgreSQL two different parameters...
                     query.distinct = false;
                     let value = if matches!(aggregate, Aggregate::Count) {
                         Expr(ExprKind::Null)
@@ -1150,7 +1176,6 @@ impl<M> Builder<M> {
                 if query.limit.is_none() && query.offset.is_none() {
                     query.order_by.clear();
                 }
-                query.lock = None;
                 query = Select::new(Source(SourceKind::Subquery {
                     query: Arc::new(query),
                     alias: "aggregate_table".into(),
@@ -1158,7 +1183,6 @@ impl<M> Builder<M> {
             }
             query.columns = vec![Expr(ExprKind::Aggregate(aggregate, Box::new(expr))).alias("aggregate")];
             query.order_by.clear();
-            query.lock = None;
             Ok(execution.query(Statement::Select(&query)))
         }
     }
@@ -1236,7 +1260,7 @@ fn resolve_output(query: &Select, column: &mut ColumnRef) {
         column.name = ColumnName::Named(name.to_owned());
         column.qualifiers.clear();
     } else if has_wildcard(query) {
-        // Multi-source wildcards have already been expanded; this row has only one source.
+        // Multi-source wildcards have already been expanded; this row has only one source...
         column.qualifiers.clear();
     }
 }
@@ -1318,16 +1342,20 @@ pub trait IntoUpdates {
 
 impl<const N: usize> IntoUpdates for [&str; N] {
     fn into_updates(self) -> Values {
-        self.into_iter().collect::<Vec<_>>().into_updates()
+        updates_from_columns(self)
     }
 }
 
 impl IntoUpdates for Vec<&str> {
     fn into_updates(self) -> Values {
-        self.into_iter().fold(Values::new(), |values, column| {
-            values.set(column, super::excluded(column))
-        })
+        updates_from_columns(self)
     }
+}
+
+fn updates_from_columns<'a>(columns: impl IntoIterator<Item = &'a str>) -> Values {
+    columns.into_iter().fold(Values::new(), |values, column| {
+        values.set(column, super::excluded(column))
+    })
 }
 
 impl IntoUpdates for Values {

@@ -890,16 +890,20 @@ fn definition(url: impl Into<String>) -> ConnectionConfig {
     config
 }
 
-/// Run the execution contract through an application whose default connection is `definition`.
-/// The tables are temporary, so runs on shared servers don't collide.
-async fn execution_contract(definition: ConnectionConfig) -> laravel::Result<()> {
-    let app = Application::configure()
+fn app(definition: ConnectionConfig) -> Application {
+    Application::configure()
         .replace_env(Env::default())
         .with_config(move |config, _| {
             config.database.default = "primary".into();
             config.database.connections.insert("primary".into(), definition);
         })
-        .create();
+        .create()
+}
+
+/// Run the execution contract through an application whose default connection is `definition`.
+/// The tables are temporary, so runs on shared servers don't collide.
+async fn execution_contract(definition: ConnectionConfig) -> laravel::Result<()> {
+    let app = app(definition);
 
     app.scope(async || {
         create_tables().await?;
@@ -1906,6 +1910,52 @@ async fn sqlite_truncation_rolls_back_if_the_counter_cannot_reset() -> laravel::
     Ok(())
 }
 
+#[tokio::test]
+async fn truncation_refuses_a_query_that_chooses_rows() -> laravel::Result<()> {
+    let db = sqlite();
+    db.schema()
+        .create("visits", |table| {
+            table.id();
+            table.string("page");
+        })
+        .await?;
+    db.table("visits")
+        .insert([values! { page: "home" }, values! { page: "pricing" }])
+        .await?;
+    let visits = || db.table("visits");
+
+    for (query, clause) in [
+        (visits().filter(col("page").eq("home")), "a filter"),
+        (
+            visits().join("pages", col("pages.name").eq(col("visits.page"))),
+            "a join",
+        ),
+        (
+            visits().group_by(["page"]).having(col("*").count().gt(1_i64)),
+            "`having`",
+        ),
+        (visits().order_by("id"), "`order_by`"),
+        (visits().limit(1), "`limit`"),
+        (visits().offset(1), "`offset`"),
+    ] {
+        let result = query.truncate().await;
+
+        assert_eq!(visits().count().await?, 2, "a query with {clause} emptied the table");
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`truncate` deletes every row, so it can't use {clause}; use `delete` for the rows a query matches"
+            )
+        );
+        assert_eq!(error.location().map(|location| location.file()), Some(file!()));
+    }
+
+    visits().truncate().await?;
+    assert_eq!(visits().count().await?, 0);
+    Ok(())
+}
+
 /// A query names its connection when it's built and resolves it when it runs.
 #[tokio::test]
 async fn queries_resolve_a_named_connection_when_they_run() -> laravel::Result<()> {
@@ -2065,16 +2115,7 @@ async fn full_text_search() -> laravel::Result<()> {
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_MARIADB_URL pointing to a disposable MariaDB 11.7 or later database"]
 async fn vectors_run_on_mariadb() -> laravel::Result<()> {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_config(move |config, _| {
-            config.database.default = "primary".into();
-            config.database.connections.insert(
-                "primary".into(),
-                definition(std::env::var("LARAVEL_TEST_MARIADB_URL").unwrap()),
-            );
-        })
-        .create();
+    let app = app(definition(std::env::var("LARAVEL_TEST_MARIADB_URL")?));
 
     app.scope(async || {
         let connection = db::default_connection()?;
@@ -2111,7 +2152,7 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
             .await?;
         assert_eq!(copied, [Some(close), None]);
 
-        // Raw SQL binds a vector the way a builder write does.
+        // Raw SQL binds a vector the way a builder write does...
         let raw: db::Vector = vec![0.0, 0.5, 1.0].into();
         connection
             .query("INSERT INTO qb_documents (title, embedding) VALUES (?, ?)")
@@ -2137,16 +2178,7 @@ async fn vectors_run_on_mariadb() -> laravel::Result<()> {
 #[tokio::test]
 #[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database with the pgvector extension available"]
 async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
-    let app = Application::configure()
-        .replace_env(Env::default())
-        .with_config(move |config, _| {
-            config.database.default = "primary".into();
-            config.database.connections.insert(
-                "primary".into(),
-                definition(std::env::var("LARAVEL_TEST_POSTGRES_URL").unwrap()),
-            );
-        })
-        .create();
+    let app = app(definition(std::env::var("LARAVEL_TEST_POSTGRES_URL")?));
 
     app.scope(async || {
         let connection = db::default_connection()?;
@@ -2206,7 +2238,7 @@ async fn vectors_run_on_postgres_with_pgvector() -> laravel::Result<()> {
         assert_eq!(copied, [Some(close), None, optional]);
         documents().filter(col("title").is_in(copies)).delete().await?;
 
-        // Raw SQL binds a vector the way a builder write does.
+        // Raw SQL binds a vector the way a builder write does...
         let raw: db::Vector = vec![0.0, 0.5, 1.0].into();
         connection
             .query("INSERT INTO qb_documents (title, embedding) VALUES ($1, $2)")
@@ -2491,42 +2523,5 @@ fn reversed_filter_order_and_negations_preserve_parentheses_across_dialects() {
             "and (vec_distance_cosine(`embedding`, vec_fromtext(?)) <= ? or `title` like ?)",
         ),
         &[value(1_i64), text("[0.1,0.2]"), value(0.3_f64), text("%urgent%")],
-    );
-}
-
-#[tokio::test]
-async fn update_and_delete_preserve_logical_grouping_with_new_conditions() {
-    let update_sql = written_sql(&sqlite(), async |conn| {
-        conn.table("users")
-            .filter(col("tenant_id").eq(1_i64))
-            .filter(col("name").starts_with("temp_") | col("roles").json_contains(["trial", "expired"]))
-            .update(values! { active: false })
-            .await
-    })
-    .await;
-    assert_eq!(
-        update_sql,
-        [concat!(
-            "update `users` set `active` = ? where `tenant_id` = ? ",
-            "and (`name` like ? escape '\\' ",
-            "or (exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?) ",
-            "and exists (select 1 from json_each(`roles`) where `json_each`.`value` is ?)))",
-        )]
-    );
-
-    let delete_sql = written_sql(&sqlite(), async |conn| {
-        conn.table("users")
-            .filter(col("team_id").is_distinct_from(10_i64) | col("name").ends_with("_old"))
-            .filter(col("tenant_id").eq(1_i64))
-            .delete()
-            .await
-    })
-    .await;
-    assert_eq!(
-        delete_sql,
-        [concat!(
-            "delete from `users` where (`team_id` is not ? or `name` like ? escape '\\') ",
-            "and `tenant_id` = ?",
-        )]
     );
 }

@@ -51,7 +51,7 @@ pub use self::builder::{
     BuilderInternals, ColumnTest, ConditionInternals, ExprInternals, Operator, OrderInternals, Test,
 };
 pub(crate) use self::builder::{ColumnName, ExprKind, On, Requalify, SourceKind, row_number};
-pub(crate) use self::builder::{Creates, Entries, Loader, Timestamps};
+pub(crate) use self::builder::{Creates, Entries, InlineColumn, Loader, Timestamps};
 pub use self::callbacks::{AfterCommitError, after_commit};
 pub use self::connection::Connection;
 pub use self::diagnostics::{
@@ -172,6 +172,10 @@ pub use laravel_rust_database_macros::FromRow;
 ///
 /// A type that implements only `Serialize` binds but doesn't decode. When it also implements
 /// `Deserialize`, it works as a [`FromRow`](macro@FromRow) field and with `try_get`.
+///
+/// To accept a struct with named fields in a form, mark it `#[laravel::input]` in place of
+/// deriving `Deserialize`. Requests then validate its fields with their own rules. An enum or tuple
+/// struct that derives `db::Json` validates as the JSON it serializes to.
 ///
 /// ```no_run
 /// # async fn example() -> laravel::Result<()> {
@@ -423,7 +427,7 @@ impl Entry {
     /// them apart.
     fn driver<DB: Backend>(&self) -> Driver {
         match DB::DRIVER {
-            Driver::MySql if self.config.source.is_mariadb() => Driver::MariaDb,
+            Driver::MySql if is_mariadb(&self.config.source) => Driver::MariaDb,
             driver => driver,
         }
     }
@@ -476,6 +480,15 @@ impl Drop for Entry {
         let pools = self.pools.get_mut().unwrap_or_else(PoisonError::into_inner);
         pools.retire();
     }
+}
+
+fn is_mariadb(source: &crate::config::database::Source) -> bool {
+    #[cfg(feature = "database-mysql")]
+    if matches!(source, crate::config::database::Source::MariaDb(_)) {
+        return true;
+    }
+
+    matches!(source, crate::config::database::Source::Url(url) if url.starts_with("mariadb:"))
 }
 
 struct Registry {

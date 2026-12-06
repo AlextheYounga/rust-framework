@@ -13,25 +13,11 @@ const INDEX: &str = "2026_01_02_000000_index_users_email";
 const AUDITS: &str = "2026_01_01_120000_create_audits_table";
 const POSTS: &str = "2026_03_01_000000_create_posts_table";
 
-pub fn users() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/users")
-}
-
-pub fn audits() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/audits")
-}
-
-fn framework() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/framework")
-}
-
-fn failing() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/failing")
-}
-
-fn failing_connection() -> Migrations {
-    db::migrations!("tests/fixtures/migrations/failing-connection")
-}
+db::migrations!(pub fn users = "tests/fixtures/migrations/users");
+db::migrations!(pub fn audits = "tests/fixtures/migrations/audits");
+db::migrations!(fn framework = "tests/fixtures/migrations/framework");
+db::migrations!(fn failing = "tests/fixtures/migrations/failing");
+db::migrations!(fn failing_connection = "tests/fixtures/migrations/failing-connection");
 
 fn memory() -> ConnectionConfig {
     let mut config = ConnectionConfig::new("sqlite::memory:").initialize("PRAGMA foreign_keys = ON");
@@ -512,7 +498,7 @@ fn on_server(connection: &'static str, url: &str) -> Application {
             ("DB_CONNECTION", connection),
             ("DATABASE_URL", url),
         ]))
-        // One physical connection, so a session setting left behind by a command is visible.
+        // One physical connection, so a session setting left behind by a command is visible...
         .with_config(move |config, _| {
             if let Some(connection) = config.database.connections.get_mut(connection) {
                 connection.max_connections = 1;
@@ -604,6 +590,77 @@ async fn postgres_migrate_offers_to_create_a_missing_database_and_fresh_drops_it
         .await?;
     assert_eq!(tables, Some("migrations,users".to_owned()));
     assert_eq!(views, None);
+    Ok(())
+}
+
+#[cfg(feature = "database-postgres")]
+#[tokio::test]
+#[ignore = "requires LARAVEL_TEST_POSTGRES_URL pointing to a disposable database"]
+async fn postgres_fresh_keeps_extension_objects_and_drops_user_objects() -> laravel::Result<()> {
+    let url = std::env::var("LARAVEL_TEST_POSTGRES_URL")?;
+    let (database, name) = missing_database(&url, "laravel_extension_views");
+    let app = on_server("postgres", &database);
+    let observer = app
+        .resolve::<DatabaseManager>()
+        .await
+        .connect(ConnectionConfig::new(url))?;
+    observer
+        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+        )))
+        .statement()
+        .await?;
+    app.command("migrate --force").await.assert_successful();
+    let connection = app.resolve::<DatabaseManager>().await.connection("postgres")?;
+    // pg_buffercache ships with PostgreSQL and, like PostGIS, owns views...
+    connection
+        .query(
+            "CREATE EXTENSION pg_buffercache; \
+             CREATE TABLE spatial_ref_sys (id INT); \
+             CREATE TABLE events (id INT) PARTITION BY RANGE (id); \
+             CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM (1) TO (100); \
+             CREATE VIEW user_ids AS SELECT id FROM users; \
+             CREATE MATERIALIZED VIEW user_id_mv AS SELECT id FROM user_ids; \
+             CREATE MATERIALIZED VIEW standalone_mv AS SELECT 1 AS one; \
+             CREATE MATERIALIZED VIEW buffercache_count AS SELECT count(*) AS total FROM pg_buffercache; \
+             CREATE FUNCTION add_ints(INT, INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT $1 + $2'; \
+             CREATE AGGREGATE sum_ints(INT) (SFUNC = add_ints, STYPE = INT, INITCOND = '0');",
+        )
+        .unprepared()
+        .await?;
+
+    let first = app.command("migrate:fresh").await;
+    let second = app.command("migrate:fresh").await;
+    let views = connection
+        .query(
+            "SELECT string_agg(viewname, ',' ORDER BY viewname) FROM pg_views \
+             WHERE schemaname = 'public' AND viewname IN ('pg_buffercache', 'user_ids')",
+        )
+        .scalar::<Option<String>>()
+        .await?
+        .flatten();
+    let remaining = connection
+        .query(
+            "SELECT (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                WHERE n.nspname = 'public' \
+                AND c.relname IN ('spatial_ref_sys', 'events', 'events_2026', 'user_id_mv', 'standalone_mv', 'buffercache_count')) \
+             + (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                WHERE n.nspname = 'public' AND p.proname IN ('add_ints', 'sum_ints'))",
+        )
+        .scalar::<i64>()
+        .await?;
+
+    connection.close().await;
+    observer
+        .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {name} WITH (FORCE)"
+        )))
+        .statement()
+        .await?;
+    first.assert_successful();
+    second.assert_successful();
+    assert_eq!(views, Some("pg_buffercache".to_owned()));
+    assert_eq!(remaining, Some(0));
     Ok(())
 }
 
