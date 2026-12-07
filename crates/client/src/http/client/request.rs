@@ -5,8 +5,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use url::Url;
 
-use super::error::diagnostic_url;
-
 /// A request as it was sent, with its final URL, headers, body, and files.
 ///
 /// Fakes receive it, and they record it for assertions.
@@ -41,10 +39,6 @@ pub(super) enum SentBody {
 }
 
 impl Request {
-    pub(super) fn response_diagnostic_url(&self, url: &Url) -> String {
-        diagnostic_url(url, self.sensitive_url)
-    }
-
     /// The request's method.
     pub fn method(&self) -> &Method {
         &self.method

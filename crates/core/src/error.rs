@@ -301,15 +301,6 @@ impl Error {
         self.0.location
     }
 
-    #[doc(hidden)]
-    pub fn at(mut self, location: &'static Location<'static>) -> Self {
-        let inner = Arc::make_mut(&mut self.0);
-        inner.location = Some(location);
-        inner.trace = None;
-
-        self
-    }
-
     /// Returns the backtrace captured where the wrapped error was created.
     ///
     /// It returns `None` unless the `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` environment variable
@@ -353,6 +344,10 @@ pub trait ErrorInternals: Sized {
     /// Clears the error's recorded call site and backtrace.
     #[must_use]
     fn without_location(self) -> Self;
+
+    /// Points the error at `location` and drops its backtrace.
+    #[must_use]
+    fn at(self, location: &'static Location<'static>) -> Self;
 
     /// Points the error at `location`, the application's call that returned it, and keeps the
     /// error's backtrace for the debug page's application frame.
@@ -411,6 +406,14 @@ impl ErrorInternals for Error {
     fn without_location(mut self) -> Self {
         let inner = Arc::make_mut(&mut self.0);
         inner.location = None;
+        inner.trace = None;
+
+        self
+    }
+
+    fn at(mut self, location: &'static Location<'static>) -> Self {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.location = Some(location);
         inner.trace = None;
 
         self
@@ -536,14 +539,20 @@ pub(crate) fn wants_trace() -> bool {
 }
 
 /// A source file's path for an error's location. A dependency's path starts at its crate's
-/// directory, or a git dependency's at its checkout, not in the Cargo home that built it.
+/// directory, or a git dependency's at its checkout, not in the Cargo home that built it. On
+/// Windows, the compiler separates the Cargo home's directories with `\`.
 #[doc(hidden)]
 pub fn source_path(file: &str) -> &str {
-    if let Some((_, path)) = file.split_once("/registry/src/") {
-        return path.split_once('/').map_or(path, |(_, crate_path)| crate_path);
+    let after = move |unix: &str, windows: &str| {
+        file.split_once(unix)
+            .or_else(|| file.split_once(windows))
+            .map(|(_, path)| path)
+    };
+    if let Some(path) = after("/registry/src/", r"\registry\src\") {
+        return path.split_once(['/', '\\']).map_or(path, |(_, crate_path)| crate_path);
     }
 
-    file.split_once("/git/checkouts/").map_or(file, |(_, path)| path)
+    after("/git/checkouts/", r"\git\checkouts\").unwrap_or(file)
 }
 
 /// A caller location as `file:line:column`, with the file's [`source_path`].
@@ -953,16 +962,31 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_registry_dependency_path_starts_at_the_crate() {
+        assert_eq!(
+            source_path(
+                r"C:\Users\taylor\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-queue-0.1.6\src\queue\database.rs"
+            ),
+            r"laravel-rust-queue-0.1.6\src\queue\database.rs"
+        );
+    }
+
+    #[test]
     fn a_git_dependency_path_starts_at_the_checkout() {
         assert_eq!(
             source_path("/home/taylor/.cargo/git/checkouts/sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"),
             "sqlx-5a1b2c3d4e5f6a7b/f00ba12/sqlx-core/src/pool.rs"
+        );
+        assert_eq!(
+            source_path(r"C:\Users\taylor\.cargo\git\checkouts\sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"),
+            r"sqlx-5a1b2c3d4e5f6a7b\f00ba12\sqlx-core\src\pool.rs"
         );
     }
 
     #[test]
     fn an_application_path_is_unchanged() {
         assert_eq!(source_path("src/console/mod.rs"), "src/console/mod.rs");
+        assert_eq!(source_path(r"src\console\mod.rs"), r"src\console\mod.rs");
     }
 
     #[test]
